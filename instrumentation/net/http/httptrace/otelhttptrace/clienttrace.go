@@ -132,13 +132,13 @@ type clientTracer struct {
 
 	tracerProvider trace.TracerProvider
 
-	tr trace.Tracer
-
+	tr                trace.Tracer
 	activeHooks       map[string]context.Context
 	root              trace.Span
 	mtx               sync.Mutex
 	stopGetConnWatch  func() bool
 	getConnGeneration uint64
+	waitForCleanup    bool
 	redactedHeaders   map[string]struct{}
 	addHeaders        bool
 	useSpans          bool
@@ -155,7 +155,31 @@ type clientTracer struct {
 // If a request fails before acquiring a connection, net/http does not provide
 // a trace callback for that failure. Callers using this trace directly should
 // cancel ctx when the request completes to finish any pending http.getconn span.
+// Use NewClientTraceWithDone to wait for this cleanup before shutting down the
+// tracer provider.
 func NewClientTrace(ctx context.Context, opts ...ClientTraceOption) *httptrace.ClientTrace {
+	_, clientTrace := newClientTrace(ctx, opts...)
+	return clientTrace
+}
+
+// NewClientTraceWithDone returns an httptrace.ClientTrace and a channel that
+// is closed after ctx is canceled and any pending http.getconn span has ended.
+// Callers can wait on the channel before shutting down the tracer provider.
+// Callers must cancel ctx after the request completes.
+func NewClientTraceWithDone(ctx context.Context, opts ...ClientTraceOption) (*httptrace.ClientTrace, <-chan struct{}) {
+	ct, clientTrace := newClientTrace(ctx, opts...)
+	done := make(chan struct{})
+	ct.waitForCleanup = true
+	context.AfterFunc(ctx, func() {
+		if ct.useSpans {
+			ct.endGetConn(context.Cause(ctx))
+		}
+		close(done)
+	})
+	return clientTrace, done
+}
+
+func newClientTrace(ctx context.Context, opts ...ClientTraceOption) (*clientTracer, *httptrace.ClientTrace) {
 	ct := &clientTracer{
 		Context:     ctx,
 		activeHooks: make(map[string]context.Context),
@@ -187,7 +211,7 @@ func NewClientTrace(ctx context.Context, opts ...ClientTraceOption) *httptrace.C
 		trace.WithInstrumentationVersion(Version),
 	)
 
-	return &httptrace.ClientTrace{
+	return ct, &httptrace.ClientTrace{
 		GetConn:              ct.getConn,
 		GotConn:              ct.gotConn,
 		PutIdleConn:          ct.putIdleConn,
@@ -330,6 +354,12 @@ func (ct *clientTracer) getConn(host string) {
 	}
 	ct.start("http.getconn", "http.getconn", ct.semconv.TraceAttributes(host)...)
 	if !ct.useSpans {
+		return
+	}
+	if ct.waitForCleanup {
+		if ct.Err() != nil {
+			ct.endGetConn(context.Cause(ct.Context))
+		}
 		return
 	}
 

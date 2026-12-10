@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"net/http/httptrace"
 	"net/textproto"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -388,6 +389,67 @@ func TestHTTPGetConnSpanEndsAfterDialFailureAndContextCleanup(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return len(getSpansFromRecorder(fixture.SpanRecorder, "http.getconn")) == 1
 	}, time.Second, time.Millisecond)
+}
+
+func TestNewClientTraceDoneSignalsCleanupBeforeProviderShutdown(t *testing.T) {
+	fixture := prepareClientTraceTest(t)
+	exporter := tracetest.NewInMemoryExporter()
+	tp := trace.NewTracerProvider(trace.WithSyncer(exporter))
+	t.Cleanup(func() {
+		_ = tp.Shutdown(context.Background())
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	ctx, root := tp.Tracer("test").Start(ctx, "root")
+	clientTrace, done := otelhttptrace.NewClientTraceWithDone(ctx, otelhttptrace.WithTracerProvider(tp))
+	getConn := clientTrace.GetConn
+	var getConnCalls atomic.Int32
+	clientTrace.GetConn = func(host string) {
+		getConnCalls.Add(1)
+		getConn(host)
+	}
+
+	dialErr := errors.New("dial failed")
+	transport := &http.Transport{
+		DialContext: func(context.Context, string, string) (net.Conn, error) {
+			return nil, dialErr
+		},
+	}
+	t.Cleanup(transport.CloseIdleConnections)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fixture.URL, http.NoBody)
+	require.NoError(t, err)
+	req = req.WithContext(httptrace.WithClientTrace(ctx, clientTrace))
+
+	resp, err := (&http.Client{Transport: transport}).Do(req)
+	require.ErrorIs(t, err, dialErr)
+	require.Positive(t, getConnCalls.Load(), "expected net/http to call GetConn")
+	if resp != nil {
+		require.NoError(t, resp.Body.Close())
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for client trace cleanup")
+	}
+	root.End()
+	require.NotEmpty(t, exporter.GetSpans(), "expected the root span to be exported")
+
+	var getConnSpanEnded bool
+	for _, span := range exporter.GetSpans() {
+		if span.Name == "http.getconn" {
+			getConnSpanEnded = true
+			break
+		}
+	}
+	require.True(t, getConnSpanEnded, "expected the failed connection span to be exported; got spans: %v", exporter.GetSpans())
+
+	shutdownCtx, shutdownCancel := context.WithTimeout(t.Context(), time.Second)
+	defer shutdownCancel()
+	require.NoError(t, tp.Shutdown(shutdownCtx))
 }
 
 func TestHTTPRedirectGetConnSpanEndsAfterDialFailureAndContextCleanup(t *testing.T) {
